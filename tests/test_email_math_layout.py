@@ -1,7 +1,7 @@
 import re
 import unittest
 from email import policy
-from email.parser import Parser
+from email.parser import BytesParser
 from unittest.mock import patch
 
 from src.api.emailer import Emailer, _md_to_html
@@ -23,7 +23,7 @@ class EmailMathLayoutTests(unittest.TestCase):
             sendmail.assert_called_once()
             raw = sendmail.call_args.args[2]
 
-        message = Parser(policy=policy.default).parsestr(raw)
+        message = BytesParser(policy=policy.default).parsebytes(raw)
         html = message.get_body(preferencelist=('html',)).get_content()
         self.assertIn('vertical-align:-3px', html)
         self.assertIn('max-width:100%;height:auto;', html)

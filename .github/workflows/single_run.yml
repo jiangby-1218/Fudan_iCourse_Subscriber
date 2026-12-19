@@ -13,6 +13,11 @@ on:
         default: false
         type: boolean
 
+# Both workflows recover the same queue before publishing encrypted state.
+concurrency:
+  group: icourse-email-delivery
+  cancel-in-progress: false
+
 permissions:
   contents: write
 

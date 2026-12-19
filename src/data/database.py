@@ -404,12 +404,14 @@ class Database:
         """Find lectures that are processed but not yet emailed."""
         with self._lock:
             rows = self.conn.execute(
-                """SELECT l.*, c.title AS course_title, c.teacher
+                """SELECT l.sub_id, l.course_id, l.sub_title, l.date, l.summary,
+                            c.title AS course_title, c.teacher
                    FROM lectures l
                    JOIN courses c ON l.course_id = c.course_id
                    WHERE l.processed_at IS NOT NULL
                      AND l.emailed_at IS NULL
-                     AND l.summary IS NOT NULL""",
+                     AND l.summary IS NOT NULL
+                   ORDER BY l.course_id, l.date, l.sub_id""",
             ).fetchall()
         return [dict(row) for row in rows]
 

@@ -1,4 +1,5 @@
 import base64
+from email import policy
 import json
 import math
 from pathlib import Path
@@ -304,40 +305,79 @@ class Emailer:
         self.password = config.SMTP_PASSWORD
         self.receiver = config.RECEIVER_EMAIL
 
-    def send(self, items: list[dict]) -> bool:
-        """Send a single email containing all lecture summaries.
+    MAX_LECTURES = 5
+    MAX_IMAGES = 300
+    MAX_BYTES = 15_000_000
 
-        LaTeX formulas are rendered as PNG images and embedded directly into
-        the email via CID attachments, so they display on all clients
-        (including mobile) without loading external images.
+    def send(self, items: list[dict], *, on_sent=None) -> bool:
+        """Checkpoint accepted batches before attempting the next one."""
+        courses = {}
+        for item in items:
+            courses.setdefault(item.get("course_id") or item["course_title"], []).append(item)
 
-        Args:
-            items: List of dicts, each with keys:
-                   course_title, sub_title, date, summary
-                   Optional key:
-                   is_update — bool, True for re-summarized lectures (v2
-                               PPT-aware format replacing an older v1 summary).
-                               Adds an "（含 PPT 识别·更新）" subject suffix and
-                               an inline 更新 badge per affected lecture.
+        # Plan with the longest possible numbering. Keep only item references
+        # between passes, not the encoded messages for an entire semester.
+        batches = []
+        for lectures in courses.values():
+            for start in range(0, len(lectures), self.MAX_LECTURES):
+                group = lectures[start:start + self.MAX_LECTURES]
+                batches.extend(self._split(group, len(items)))
 
-        Returns:
-            True if email was sent successfully, False otherwise.
-        """
-        if not items:
-            return True
+        success = True
+        for index, (batch, plain) in enumerate(batches, 1):
+            label = f"[Emailer] [{index}/{len(batches)}] lectures={len(batch)}"
+            try:
+                raw = self._encode(batch, index, len(batches), plain)
+                if raw is None:
+                    print(f"{label} exceeds limits even as text, left pending")
+                    success = False
+                    continue
+                if not self._deliver(raw):
+                    print(f"{label} failed, left pending")
+                    success = False
+                    continue
+            except Exception as exc:
+                print(f"{label} failed: {type(exc).__name__}")
+                success = False
+                continue
+            # A checkpoint error must never trigger another SMTP attempt.
+            if on_sent:
+                on_sent([item["sub_id"] for item in batch])
+            print(f"{label} accepted bytes={len(raw)} plain={plain}", flush=True)
+        return success
 
-        any_update = any(item.get("is_update") for item in items)
+    def _split(self, items, upper):
+        try:
+            if self._encode(items, upper, upper, False) is not None:
+                yield items, False
+                return
+        except Exception as exc:
+            print(f"[Emailer] HTML build failed: {type(exc).__name__}")
+        if len(items) == 1:
+            yield items, True
+            return
+        mid = len(items) // 2
+        yield from self._split(items[:mid], upper)
+        yield from self._split(items[mid:], upper)
 
+    def _encode(self, items, index, total, plain_only) -> bytes | None:
+        msg = self._build(items, plain_only)
+        if msg is None:
+            return None
+        subject = f"[FiCS] [{index}/{total}] {items[0]['course_title']} ({len(items)})"
+        if any(item.get("is_update") for item in items):
+            subject += "（含 PPT 识别·更新）"
+        msg["Subject"] = subject
+        msg["From"] = formataddr(("iCourse Subscriber", self.sender))
+        msg["To"] = self.receiver
+        raw = msg.as_bytes(policy=policy.SMTP)
+        return raw if len(raw) <= self.MAX_BYTES else None
+
+    def _build(self, items, plain_only):
         # Group by course (preserve insertion order)
         courses: OrderedDict[str, list[dict]] = OrderedDict()
         for item in items:
             courses.setdefault(item["course_title"], []).append(item)
-
-        # Subject
-        parts = [f"{ct} ({len(lecs)})" for ct, lecs in courses.items()]
-        subject = f"[FiCS] {', '.join(parts)}"
-        if any_update:
-            subject += "（含 PPT 识别·更新）"
 
         # Plain text (Markdown as-is, readable without rendering)
         plain_sections = []
@@ -352,6 +392,9 @@ class Emailer:
                 )
                 plain_sections.append(lec["summary"])
         plain = "\n".join(plain_sections)
+
+        if plain_only:
+            return MIMEText(plain, "plain", "utf-8")
 
         # HTML (Markdown → styled HTML with CID-embedded LaTeX images)
         cid_images: dict[str, bytes] = {}
@@ -396,6 +439,8 @@ class Emailer:
                 body_parts.append(
                     _md_to_html(lec["summary"], cid_images=cid_images)
                 )
+                if len(cid_images) > self.MAX_IMAGES:
+                    return None
                 body_parts.append("<hr>")
 
         html = (
@@ -409,10 +454,6 @@ class Emailer:
 
         # Build MIME: related > alternative > (plain, html) + image attachments
         msg = MIMEMultipart("related")
-        msg["Subject"] = subject
-        msg["From"] = formataddr(("iCourse Subscriber", self.sender))
-        msg["To"] = self.receiver
-
         msg_alt = MIMEMultipart("alternative")
         msg_alt.attach(MIMEText(plain, "plain", "utf-8"))
         msg_alt.attach(MIMEText(html, "html", "utf-8"))
@@ -426,21 +467,25 @@ class Emailer:
                                 filename=f"{cid}.png")
             msg.attach(img_part)
 
-        if cid_images:
-            print(f"[Emailer] Embedded {len(cid_images)} LaTeX images as CID")
+        return msg
 
-        # Retry with exponential backoff
+    def _deliver(self, raw: bytes) -> bool:
         for attempt in range(3):
+            accepted = False
             try:
-                with smtplib.SMTP_SSL(self.host, self.port) as server:
+                with smtplib.SMTP_SSL(self.host, self.port, timeout=60) as server:
                     server.login(self.sender, self.password)
-                    server.sendmail(self.sender, self.receiver, msg.as_string())
-                print(f"[Emailer] Sent: {subject}")
+                    server.sendmail(self.sender, self.receiver, raw)
+                    accepted = True
                 return True
-            except Exception as e:
-                print(f"[Emailer] Attempt {attempt + 1}/3 failed: {e}")
+            except (OSError, smtplib.SMTPException) as exc:
+                # QUIT can fail after DATA has already been accepted.
+                if accepted:
+                    return True
+                code = getattr(exc, "smtp_code", None)
+                print(f"[Emailer] Attempt {attempt + 1}: {type(exc).__name__} {code}")
+                if code and code >= 500:
+                    break
                 if attempt < 2:
                     time.sleep(2 ** attempt)
-
-        print("[Emailer] All send attempts failed.")
         return False
