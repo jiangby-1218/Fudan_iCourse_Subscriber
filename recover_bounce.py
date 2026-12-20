@@ -1,5 +1,7 @@
 """One-off recovery for the bounced SMTP transaction. No AI imports."""
 import os
+import smtplib
+import time
 
 from src.api.emailer import Emailer
 from src.data.database import Database
@@ -13,7 +15,7 @@ def select_batch(db):
         WHERE l.emailed_at LIKE '2026-12-19T14:45:03%'
         ORDER BY l.course_id,l.date,l.sub_id
     """)]
-    if len(rows) != 63 or len({r["emailed_at"] for r in rows}) != 1:
+    if len(rows) != 24 or len({r["emailed_at"] for r in rows}) != 1:
         raise RuntimeError(f"Original batch mismatch ({len(rows)} rows), no mail sent")
     if not all((r["summary"] or "").strip() for r in rows):
         raise RuntimeError("Incomplete saved summaries")
@@ -33,6 +35,31 @@ if __name__ == "__main__":
         with open(os.environ["GITHUB_OUTPUT"], "a") as output:
             print("accepted=yes", file=output)
 
-    ok = mailer.send(items, on_sent=checkpoint)
-    db.conn.close()
-    raise SystemExit(0 if ok else 1)
+    batches = []
+    courses = {}
+    for item in items:
+        courses.setdefault(item["course_id"], []).append(item)
+    for group in courses.values():
+        batches.extend(group[i:i+5] for i in range(0, len(group), 5))
+    messages = [mailer._encode(batch, i, len(batches), True)
+                for i, batch in enumerate(batches, 1)]
+    if not all(messages):
+        raise RuntimeError("Text exceeds wire budget")
+    print(f"Prepared {len(messages)} text messages")
+    try:
+        with smtplib.SMTP_SSL(mailer.host, mailer.port, timeout=90) as smtp:
+            smtp.login(mailer.sender, mailer.password)
+            for i, (batch, raw) in enumerate(zip(batches, messages), 1):
+                if i > 1:
+                    time.sleep(30)
+                smtp.sendmail(mailer.sender, mailer.receiver, raw)
+                checkpoint([item["sub_id"] for item in batch])
+                print(f"[Emailer] [{i}/{len(messages)}] lectures={len(batch)} accepted")
+    except (OSError, smtplib.SMTPException) as exc:
+        detail = str(getattr(exc, "smtp_error", "")).lower()
+        hints = [key for key in ("spam", "frequen", "limit", "busy", "policy",
+                 "block", "reject", "too many", "quota") if key in detail]
+        print("[Emailer]", type(exc).__name__, getattr(exc, "smtp_code", None), hints)
+        raise SystemExit(1)
+    finally:
+        db.conn.close()

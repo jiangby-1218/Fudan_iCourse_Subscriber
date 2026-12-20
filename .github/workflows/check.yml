@@ -21,18 +21,12 @@ jobs:
           ref: data
           path: encrypted
       - name: Verify original snapshot
-        run: test "$(git -C encrypted rev-parse HEAD)" = "43fe103957f7c7b2823a5d29b3788bb0872cd4d6"
+        run: test "$(git -C encrypted rev-parse HEAD)" = "312d87a9f472e37dcff4f459bb93bd0e44f7f309"
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install local rendering dependencies
-        run: |
-          python -m pip install pycryptodome markdown pygments cairosvg
-          python -c "import cairosvg"
-          npm ci --omit=dev --ignore-scripts
+      - name: Install mail and database dependencies
+        run: python -m pip install pycryptodome markdown pygments
       - name: Restore encrypted snapshot
         env:
           STUID: ${{ secrets.STUID }}
